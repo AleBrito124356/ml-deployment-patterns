@@ -1,0 +1,2 @@
+# Trained model versions land here as models/<name>_<version>/.
+# Run: python -m src.train_demo
