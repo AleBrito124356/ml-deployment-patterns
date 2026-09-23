@@ -1,8 +1,16 @@
 """Latency shootout: joblib server vs ONNX server.
 
-Fires a fixed payload at both /predict endpoints under two load profiles and
-reports p50/p95/p99 plus throughput as a markdown table. The payload is built
-from the model's feature means (from metadata) so it is always schema-valid.
+Fires schema-valid payloads at both servers under up to three load profiles
+and reports p50/p95/p99, request throughput and row throughput as a markdown
+table:
+
+* ``sequential``  one request at a time (pure per-request latency),
+* ``concurrent``  ``--concurrency`` requests in flight (queueing under load),
+* ``batch``       sequential calls to ``/predict/.../batch`` with
+  ``--batch-size`` rows each (only when ``--batch-size`` > 0).
+
+The payload is built from the model's feature means (from metadata) so it is
+always schema-valid.
 
 Both servers must be running, e.g.::
 
@@ -11,24 +19,30 @@ Both servers must be running, e.g.::
 
 Then::
 
-    python -m src.benchmark --requests 500 --concurrency 32
+    python -m src.benchmark --requests 500 --concurrency 16 --batch-size 256
 
-Numbers are machine-dependent. Report your own; do not trust anyone else's.
+Read the concurrent row with care: a single uvicorn worker runs sync
+endpoints in a thread pool, and CPU-bound inference holds the GIL, so more
+in-flight requests mostly means longer queues, not more throughput. Scale
+with ``--workers`` (or ``WEB_CONCURRENCY``) and with the batch endpoint.
+Numbers are machine-dependent: report your own, do not trust anyone else's.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import statistics
+import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
 import numpy as np
 
 from src.registry import ModelRegistry
+
+PROFILES = ("sequential", "concurrent", "batch")
 
 
 def build_payload(metadata: Dict[str, Any]) -> Dict[str, Any]:
@@ -59,17 +73,22 @@ async def _one(client: httpx.AsyncClient, url: str, payload: Dict[str, Any]) -> 
     return (time.perf_counter() - start) * 1000.0
 
 
+def _finish(latencies: List[float], n: int, wall: float, rows_per_request: int) -> Dict[str, float]:
+    result = percentiles(latencies)
+    result["throughput_rps"] = n / wall if wall > 0 else float("nan")
+    result["rows_per_s"] = result["throughput_rps"] * rows_per_request
+    result["rows_per_request"] = rows_per_request
+    return result
+
+
 async def run_sequential(
-    client: httpx.AsyncClient, url: str, payload: Dict[str, Any], n: int
+    client: httpx.AsyncClient, url: str, payload: Dict[str, Any], n: int, rows_per_request: int = 1
 ) -> Dict[str, float]:
     latencies: List[float] = []
     wall_start = time.perf_counter()
     for _ in range(n):
         latencies.append(await _one(client, url, payload))
-    wall = time.perf_counter() - wall_start
-    result = percentiles(latencies)
-    result["throughput_rps"] = n / wall if wall > 0 else float("nan")
-    return result
+    return _finish(latencies, n, time.perf_counter() - wall_start, rows_per_request)
 
 
 async def run_concurrent(
@@ -84,83 +103,111 @@ async def run_concurrent(
 
     wall_start = time.perf_counter()
     await asyncio.gather(*(worker() for _ in range(n)))
-    wall = time.perf_counter() - wall_start
-    result = percentiles(latencies)
-    result["throughput_rps"] = n / wall if wall > 0 else float("nan")
-    return result
+    return _finish(latencies, n, time.perf_counter() - wall_start, 1)
 
 
 async def warmup(client: httpx.AsyncClient, url: str, payload: Dict[str, Any], n: int = 20) -> None:
     for _ in range(n):
-        try:
-            await _one(client, url, payload)
-        except httpx.HTTPError:
-            return
+        await _one(client, url, payload)
 
 
 async def benchmark_target(
-    name: str, base_url: str, path: str, payload: Dict[str, Any], requests: int, concurrency: int
+    name: str,
+    base_url: str,
+    path: str,
+    payload: Dict[str, Any],
+    requests: int,
+    concurrency: int,
+    batch_size: int = 0,
 ) -> Optional[Dict[str, Dict[str, float]]]:
     url = base_url.rstrip("/") + path
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    results: Dict[str, Dict[str, float]] = {}
+    limits = httpx.Limits(max_connections=max(concurrency, 1), max_keepalive_connections=max(concurrency, 1))
+    async with httpx.AsyncClient(timeout=60.0, limits=limits) as client:
         try:
             await warmup(client, url, payload)
         except httpx.HTTPError as exc:
-            print(f"  [{name}] not reachable at {url}: {exc}")
+            print(f"  [{name}] not usable at {url}: {exc}")
             return None
         print(f"  [{name}] sequential x{requests} ...")
-        seq = await run_sequential(client, url, payload, requests)
+        results["sequential"] = await run_sequential(client, url, payload, requests)
         print(f"  [{name}] concurrent x{requests} (c={concurrency}) ...")
-        con = await run_concurrent(client, url, payload, requests, concurrency)
-    return {"sequential": seq, "concurrent": con}
+        results["concurrent"] = await run_concurrent(client, url, payload, requests, concurrency)
+        if batch_size > 0:
+            batch_url = url + "/batch"
+            batch_payload = {"instances": [payload] * batch_size}
+            n_batches = max(10, requests // 10)
+            await warmup(client, batch_url, batch_payload, n=3)
+            print(f"  [{name}] batch x{n_batches} ({batch_size} rows each) ...")
+            results["batch"] = await run_sequential(
+                client, batch_url, batch_payload, n_batches, rows_per_request=batch_size
+            )
+    return results
 
 
 def render_markdown(results: Dict[str, Dict[str, Dict[str, float]]], meta: Dict[str, Any]) -> str:
     lines: List[str] = []
     lines.append(f"# Latency benchmark: {meta['model']}_{meta['version']}")
     lines.append("")
-    lines.append(f"- requests: {meta['requests']}  concurrency: {meta['concurrency']}")
-    lines.append(f"- payload: feature means from metadata")
-    lines.append("- latencies in milliseconds, client-side, machine-dependent")
+    lines.append(
+        f"- requests: {meta['requests']}  concurrency: {meta['concurrency']}  "
+        f"batch size: {meta.get('batch_size') or 'off'}"
+    )
+    lines.append("- payload: feature means from metadata")
+    lines.append("- latencies in milliseconds per HTTP request, client-side, machine-dependent")
+    lines.append(
+        "- one uvicorn worker per server unless stated otherwise: the concurrent row "
+        "shows queueing, not scaling"
+    )
     lines.append("")
-    lines.append("| backend | profile | p50 | p95 | p99 | mean | throughput rps |")
-    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| backend | profile | p50 | p95 | p99 | mean | requests/s | rows/s |")
+    lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for backend, profiles in results.items():
-        for profile in ("sequential", "concurrent"):
+        for profile in PROFILES:
+            if profile not in profiles:
+                continue
             r = profiles[profile]
+            label = profile
+            if profile == "concurrent":
+                label = f"concurrent c={meta['concurrency']}"
+            elif profile == "batch":
+                label = f"batch x{int(r['rows_per_request'])}"
             lines.append(
-                f"| {backend} | {profile} | {r['p50']:.2f} | {r['p95']:.2f} | "
-                f"{r['p99']:.2f} | {r['mean']:.2f} | {r['throughput_rps']:.0f} |"
+                f"| {backend} | {label} | {r['p50']:.2f} | {r['p95']:.2f} | "
+                f"{r['p99']:.2f} | {r['mean']:.2f} | {r['throughput_rps']:.0f} | {r['rows_per_s']:.0f} |"
             )
     lines.append("")
     return "\n".join(lines)
 
 
-async def _main_async(args) -> None:
+async def _main_async(args) -> int:
     registry = ModelRegistry(root=args.root)
     record = registry.resolve(args.model, args.version)
     payload = build_payload(record.metadata)
-    path = f"/predict/{record.name}/{record.version}"
+    path = f"/predict/{record.name}/{args.version}"
 
     targets = {"joblib": args.joblib_url, "onnx": args.onnx_url}
     results: Dict[str, Dict[str, Dict[str, float]]] = {}
     for name, base_url in targets.items():
+        if not base_url:
+            continue
         print(f"Benchmarking {name} at {base_url} ...")
         outcome = await benchmark_target(
-            name, base_url, path, payload, args.requests, args.concurrency
+            name, base_url, path, payload, args.requests, args.concurrency, args.batch_size
         )
         if outcome is not None:
             results[name] = outcome
 
     if not results:
         print("\nNo servers responded. Start the servers first (see module docstring).")
-        return
+        return 1
 
     meta = {
         "model": record.name,
         "version": record.version,
         "requests": args.requests,
         "concurrency": args.concurrency,
+        "batch_size": args.batch_size,
     }
     markdown = render_markdown(results, meta)
     print("\n" + markdown)
@@ -169,21 +216,25 @@ async def _main_async(args) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(markdown, encoding="utf-8")
     print(f"Wrote {out_path}")
+    return 0
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Benchmark joblib vs ONNX serving latency.")
     parser.add_argument("--root", default="models")
     parser.add_argument("--model", default="credit")
-    parser.add_argument("--version", default="latest")
-    parser.add_argument("--joblib-url", default="http://localhost:8000")
-    parser.add_argument("--onnx-url", default="http://localhost:8001")
+    parser.add_argument("--version", default="latest", help="version or alias to hit")
+    parser.add_argument("--joblib-url", default="http://localhost:8000", help="'' to skip")
+    parser.add_argument("--onnx-url", default="http://localhost:8001", help="'' to skip")
     parser.add_argument("--requests", type=int, default=500)
-    parser.add_argument("--concurrency", type=int, default=32)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument(
+        "--batch-size", type=int, default=0, help="rows per /batch request; 0 skips the batch profile"
+    )
     parser.add_argument("--out", default="results/benchmark.md")
-    args = parser.parse_args()
-    asyncio.run(_main_async(args))
+    args = parser.parse_args(argv)
+    return asyncio.run(_main_async(args))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
