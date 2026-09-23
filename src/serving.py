@@ -16,10 +16,23 @@ Endpoints::
     POST /reload                            hot-reload the registry from disk
     GET  /metrics                           Prometheus text exposition
 
-Status codes: 200 scored; 404 unknown model/version; 413 batch too large;
-422 contract violation (field named: wrong type, unknown field, NaN/Infinity,
-out-of-range under the ``reject`` policy); 503 artifact missing or failing
-its SHA-256 integrity check.
+Status codes: 200 scored; 404 unknown model/version/alias; 413 batch too
+large; 422 contract violation (field named: wrong type, unknown field,
+NaN/Infinity, out-of-range under the ``reject`` policy); 503 artifact missing
+or failing its SHA-256 integrity check.
+
+``{version}`` may be ``vN``, ``latest`` or a registry alias such as
+``production`` (see ``registry.py``); ``POST /reload`` picks up promotions and
+rollbacks.
+
+Shadow deployment: ``SHADOW_MODELS="credit:production=>staging"`` makes every
+request served by the champion (the version ``production`` resolves to) also
+be scored by the challenger (``staging``) *after* the response is sent. The
+client response never changes; the request log gets an ``event: shadow``
+line with both versions, both probabilities, their absolute difference and
+label agreement, and ``/metrics`` exports ``ml_shadow_abs_prob_diff``
+(histogram), ``ml_shadow_predictions_total``, ``ml_shadow_disagreements_total``
+and ``ml_shadow_errors_total``. A failing challenger is counted, never raised.
 
 Configuration comes from environment variables (``ServingSettings.from_env``);
 ``load_env_file`` reads a ``.env`` file into the environment first, without
@@ -39,7 +52,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ValidationError
 
@@ -47,6 +60,7 @@ from src.backends import Backend, get_backend, summarize_proba
 from src.monitoring import (
     DEFAULT_MIN_SAMPLES,
     LATENCY_BUCKETS,
+    PROB_DIFF_BUCKETS,
     DriftMonitor,
     MetricsRegistry,
     prometheus_exposition,
@@ -108,6 +122,36 @@ def load_env_file(path: Optional[str | Path] = None) -> Optional[Path]:
     else:
         load_dotenv(target, override=False)
     return target
+
+
+@dataclass(frozen=True)
+class ShadowRule:
+    """Mirror traffic served by ``model:champion`` to ``model:challenger``."""
+
+    model: str
+    champion: str
+    challenger: str
+
+    def __str__(self) -> str:
+        return f"{self.model}:{self.champion}=>{self.challenger}"
+
+
+_SHADOW_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*:\s*([A-Za-z0-9_.-]+)\s*=>\s*([A-Za-z0-9_.-]+)\s*$")
+
+
+def parse_shadow_models(spec: Optional[str]) -> List[ShadowRule]:
+    """Parse ``"credit:production=>staging, fraud:v3=>v4"`` into rules."""
+    rules: List[ShadowRule] = []
+    for part in (spec or "").split(","):
+        if not part.strip():
+            continue
+        match = _SHADOW_RE.match(part)
+        if not match:
+            raise ValueError(
+                f"invalid SHADOW_MODELS entry '{part.strip()}': expected <model>:<champion>=><challenger>"
+            )
+        rules.append(ShadowRule(*match.groups()))
+    return rules
 
 
 def _env_int(env: Mapping[str, str], key: str, default: int) -> int:
@@ -238,6 +282,27 @@ class ServingState:
             "Values outside the training range (min/max +/- margin std), per feature.",
             ("model", "version", "feature"),
         )
+        self.shadow_rules = parse_shadow_models(settings.shadow_models)
+        shadow_labels = ("model", "champion", "challenger")
+        self.shadow_predictions = self.metrics.counter(
+            "ml_shadow_predictions_total", "Rows scored by a shadow challenger.", shadow_labels
+        )
+        self.shadow_disagreements = self.metrics.counter(
+            "ml_shadow_disagreements_total",
+            "Rows where the challenger's label differs from the champion's.",
+            shadow_labels,
+        )
+        self.shadow_diff = self.metrics.histogram(
+            "ml_shadow_abs_prob_diff",
+            "|champion probability - challenger probability| per shadowed row.",
+            shadow_labels,
+            PROB_DIFF_BUCKETS,
+        )
+        self.shadow_errors = self.metrics.counter(
+            "ml_shadow_errors_total",
+            "Shadow scoring failures (never visible to clients), by reason.",
+            ("model", "challenger", "reason"),
+        )
 
     # -- caches ------------------------------------------------------------ #
 
@@ -321,6 +386,99 @@ class ServingState:
             elapsed, model=record.name, version=record.version, backend=self.backend.name, endpoint=endpoint
         )
         return proba, elapsed
+
+    # -- shadow ------------------------------------------------------------ #
+
+    def shadow_targets(self, record: ModelRecord) -> List[Tuple[ShadowRule, str]]:
+        """Challenger refs whose champion resolves to the version just served."""
+        targets: List[Tuple[ShadowRule, str]] = []
+        for rule in self.shadow_rules:
+            if rule.model != record.name:
+                continue
+            try:
+                champion = self.registry.resolve_ref(rule.model, rule.champion)
+                challenger = self.registry.resolve_ref(rule.model, rule.challenger)
+            except RegistryError:
+                self.shadow_errors.inc(model=rule.model, challenger=rule.challenger, reason="unresolvable")
+                continue
+            if champion == record.version and challenger != record.version:
+                targets.append((rule, challenger))
+        return targets
+
+    def run_shadow(
+        self,
+        rule: ShadowRule,
+        champion: ModelRecord,
+        rows: List[Dict[str, Any]],
+        champion_labels: np.ndarray,
+        champion_positive: np.ndarray,
+        request_id: str,
+        endpoint: str,
+    ) -> None:
+        """Score ``rows`` with the challenger; record metrics + log. Never raises."""
+        labels = {"model": champion.name, "champion": champion.version, "challenger": "?"}
+        try:
+            handle, challenger = self.backend.load(self.registry, rule.model, rule.challenger)
+            labels["challenger"] = challenger.version
+            request_model = self.request_model(challenger)
+            for row in rows:  # the challenger may have a different contract
+                request_model.model_validate(row)
+            matrix = rows_to_array(rows, challenger.metadata, dtype=self.backend.dtype)
+            start = time.perf_counter()
+            proba = self.backend.predict_proba(handle, matrix)
+            self.inference_latency.observe(
+                time.perf_counter() - start,
+                model=challenger.name,
+                version=challenger.version,
+                backend=self.backend.name,
+                endpoint="shadow",
+            )
+            ch_labels, ch_positive, _ = summarize_proba(challenger, proba)
+        except ValidationError:
+            self.shadow_errors.inc(model=champion.name, challenger=rule.challenger, reason="contract_mismatch")
+            return
+        except Exception as exc:  # a broken challenger must never affect serving
+            self.shadow_errors.inc(model=champion.name, challenger=rule.challenger, reason=type(exc).__name__)
+            return
+
+        diffs = np.abs(ch_positive - champion_positive)
+        agree = ch_labels == champion_labels
+        for diff in diffs:
+            self.shadow_diff.observe(float(diff), **labels)
+        self.shadow_predictions.inc(len(rows), **labels)
+        self.shadow_disagreements.inc(int((~agree).sum()), **labels)
+        self.log.write(
+            {
+                "ts": time.time(),
+                "request_id": request_id,
+                "event": "shadow",
+                "source": endpoint,
+                "model": champion.name,
+                "champion_version": champion.version,
+                "challenger_version": labels["challenger"],
+                "input_hashes": [self.log.digest(r) for r in rows],
+                "champion_probability": [float(p) for p in champion_positive],
+                "challenger_probability": [float(p) for p in ch_positive],
+                "abs_prob_diff": [float(d) for d in diffs],
+                "agree": [bool(a) for a in agree],
+                "backend": self.backend.name,
+            }
+        )
+
+    def schedule_shadow(
+        self,
+        background: BackgroundTasks,
+        record: ModelRecord,
+        rows: List[Dict[str, Any]],
+        labels: np.ndarray,
+        positive: np.ndarray,
+        request_id: str,
+        endpoint: str,
+    ) -> None:
+        for rule, _ in self.shadow_targets(record):
+            background.add_task(
+                self.run_shadow, rule, record, rows, np.array(labels), np.array(positive), request_id, endpoint
+            )
 
 
 def format_validation_errors(exc: ValidationError) -> List[Dict[str, Any]]:
@@ -412,7 +570,11 @@ def create_app(
 
     @app.get("/models")
     def list_models() -> Dict[str, Any]:
-        return {"models": state.registry.list_models()}
+        return {
+            "models": state.registry.list_models(),
+            "aliases": state.registry.aliases(),
+            "shadow": [str(rule) for rule in state.shadow_rules],
+        }
 
     @app.get("/models/{model}/{version}/schema")
     def model_schema(model: str, version: str) -> Dict[str, Any]:
@@ -434,7 +596,11 @@ def create_app(
 
     @app.post("/predict/{model}/{version}")
     def predict(
-        model: str, version: str, request: Request, payload: Dict[str, Any] = Body(...)
+        model: str,
+        version: str,
+        request: Request,
+        background: BackgroundTasks,
+        payload: Dict[str, Any] = Body(...),
     ) -> Dict[str, Any]:
         handle, record = state.load(model, version)  # verifies the artifact hash once, then cached
         clean, errors, warnings = state.validate(record, payload)
@@ -471,6 +637,9 @@ def create_app(
                 "backend": backend.name,
             }
         )
+        state.schedule_shadow(
+            background, record, [clean], labels, positive, request.state.request_id, "predict"
+        )
         return response
 
     @app.post("/predict/{model}/{version}/batch")
@@ -478,6 +647,7 @@ def create_app(
         model: str,
         version: str,
         request: Request,
+        background: BackgroundTasks,
         body: Dict[str, Any] = Body(...),
         strict: bool = False,
     ) -> Dict[str, Any]:
@@ -545,6 +715,9 @@ def create_app(
                     "input_hashes": [state.log.digest(r) for r in clean_rows],
                     "backend": backend.name,
                 }
+            )
+            state.schedule_shadow(
+                background, record, clean_rows, labels, positive, request.state.request_id, "batch"
             )
 
         return {
