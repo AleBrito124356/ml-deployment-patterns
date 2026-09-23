@@ -7,12 +7,13 @@ Convention: every model version lives in its own directory named
       credit_v1/
         model.joblib      # the serialized estimator
         model.onnx        # optional, produced by onnx_export.py
-        metadata.json     # features, dtypes, metrics, reference dists, sha256
+        metadata.json     # features, dtypes, metrics, reference dists, hashes
 
 The registry discovers versions from the directory names, resolves ``latest``
 by numeric version, verifies artifact integrity via the SHA-256 recorded in
-metadata, and caches loaded estimators. ``reload()`` supports the hot-reload
-endpoint in the servers.
+metadata (``sha256`` for ``model.joblib``, ``onnx_sha256`` for
+``model.onnx``), and caches loaded estimators and ONNX sessions. ``reload()``
+supports the hot-reload endpoint in the servers.
 
 Run ``python -m src.registry`` to print what is currently registered.
 """
@@ -23,11 +24,17 @@ import argparse
 import hashlib
 import json
 import re
+import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _VERSION_RE = re.compile(r"^v(\d+)$")
+
+ARTIFACT_KINDS = ("joblib", "onnx")
+# Metadata key that stores each artifact kind's SHA-256.
+_HASH_KEYS = {"joblib": "sha256", "onnx": "onnx_sha256"}
 
 
 class RegistryError(Exception):
@@ -42,6 +49,14 @@ class IntegrityError(RegistryError):
     """Artifact on disk does not match the SHA-256 recorded in metadata."""
 
 
+class ArtifactMissingError(RegistryError):
+    """The requested artifact kind was never produced for this version."""
+
+
+class ModelVersionSkewWarning(UserWarning):
+    """The runtime library version differs from the one the model was trained with."""
+
+
 def compute_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
     """Streaming SHA-256 of a file (works on large artifacts)."""
     digest = hashlib.sha256()
@@ -49,6 +64,14 @@ def compute_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
         for block in iter(lambda: fh.read(chunk_size), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def parse_version(version: str) -> int:
+    """``"v12"`` -> ``12``. Raises ``ValueError`` for anything else."""
+    match = _VERSION_RE.match(str(version))
+    if not match:
+        raise ValueError(f"invalid version '{version}': expected v<integer>, e.g. v1")
+    return int(match.group(1))
 
 
 def _version_key(version: str) -> int:
@@ -64,6 +87,11 @@ def _parse_dir_name(dirname: str) -> Optional[Tuple[str, str]]:
     if not name or not _VERSION_RE.match(version):
         return None
     return name, version
+
+
+def _major_minor(version: str) -> Tuple[int, ...]:
+    parts = re.findall(r"\d+", str(version))[:2]
+    return tuple(int(p) for p in parts)
 
 
 @dataclass
@@ -83,25 +111,69 @@ class ModelRecord:
     def onnx_path(self) -> Path:
         return self.directory / "model.onnx"
 
-    def verify_integrity(self) -> None:
-        """Recompute the artifact hash and compare to metadata.
+    def artifact_path(self, kind: str = "joblib") -> Path:
+        if kind not in ARTIFACT_KINDS:
+            raise ValueError(f"unknown artifact kind '{kind}', expected one of {ARTIFACT_KINDS}")
+        return self.joblib_path if kind == "joblib" else self.onnx_path
 
-        Raises ``IntegrityError`` if the file is missing, the metadata has no
+    def expected_sha256(self, kind: str = "joblib") -> Optional[str]:
+        return self.metadata.get(_HASH_KEYS[kind]) if kind in _HASH_KEYS else None
+
+    def verify_integrity(self, kind: str = "joblib") -> str:
+        """Recompute an artifact's hash and compare it to metadata.
+
+        ``kind`` is ``"joblib"`` (``model.joblib`` vs ``sha256``) or ``"onnx"``
+        (``model.onnx`` vs ``onnx_sha256``). Returns the verified digest.
+
+        Raises ``ArtifactMissingError`` if an ONNX artifact was never exported,
+        and ``IntegrityError`` if the file is missing, the metadata has no
         hash, or the hashes differ (a corrupted or swapped artifact).
         """
-        expected = self.metadata.get("sha256")
-        if not expected:
-            raise IntegrityError(
-                f"{self.name}_{self.version}: metadata has no sha256 to verify against"
+        path = self.artifact_path(kind)
+        label = f"{self.name}_{self.version}"
+        if kind == "onnx" and not path.exists() and not self.expected_sha256("onnx"):
+            raise ArtifactMissingError(
+                f"{label} has no model.onnx. Run: python -m src.onnx_export "
+                f"--model {self.name} --version {self.version}"
             )
-        if not self.joblib_path.exists():
-            raise IntegrityError(f"{self.name}_{self.version}: model.joblib is missing")
-        actual = compute_sha256(self.joblib_path)
+        expected = self.expected_sha256(kind)
+        if not expected:
+            hint = " (re-run python -m src.onnx_export)" if kind == "onnx" else ""
+            raise IntegrityError(
+                f"{label}: metadata has no {_HASH_KEYS[kind]} to verify {path.name} against{hint}"
+            )
+        if not path.exists():
+            raise IntegrityError(f"{label}: {path.name} is missing")
+        actual = compute_sha256(path)
         if actual != expected:
             raise IntegrityError(
-                f"{self.name}_{self.version}: sha256 mismatch "
+                f"{label}: {path.name} sha256 mismatch "
                 f"(expected {expected[:12]}..., got {actual[:12]}...)"
             )
+        return actual
+
+    def check_runtime_skew(self) -> Optional[str]:
+        """Warn when the running scikit-learn differs from the training one.
+
+        A pickle from another scikit-learn minor version may load and still
+        predict differently (or not load at all). Returns the warning text, or
+        ``None`` if versions match or cannot be compared.
+        """
+        trained = self.metadata.get("sklearn_version")
+        if not trained:
+            return None
+        try:
+            import sklearn
+        except ImportError:  # pragma: no cover - sklearn is a hard dependency
+            return None
+        if _major_minor(trained) == _major_minor(sklearn.__version__):
+            return None
+        message = (
+            f"{self.name}_{self.version} was trained with scikit-learn {trained} but "
+            f"this process runs {sklearn.__version__}; retrain or pin the version"
+        )
+        warnings.warn(message, ModelVersionSkewWarning, stacklevel=3)
+        return message
 
 
 class ModelRegistry:
@@ -111,6 +183,7 @@ class ModelRegistry:
         self.root = Path(root)
         self._records: Dict[Tuple[str, str], ModelRecord] = {}
         self._loaded: Dict[Tuple[str, str], Any] = {}
+        self._sessions: Dict[Tuple[str, str], Any] = {}
         self.discover()
 
     def discover(self) -> None:
@@ -136,8 +209,9 @@ class ModelRegistry:
             )
 
     def reload(self) -> int:
-        """Drop cached estimators and re-scan disk. Returns the version count."""
+        """Drop cached estimators/sessions and re-scan disk. Returns the version count."""
         self._loaded.clear()
+        self._sessions.clear()
         self.discover()
         return len(self._records)
 
@@ -176,9 +250,32 @@ class ModelRegistry:
         key = (record.name, record.version)
         if key not in self._loaded:
             if verify:
-                record.verify_integrity()
+                record.verify_integrity("joblib")
+            record.check_runtime_skew()
             self._loaded[key] = joblib.load(record.joblib_path)
         return self._loaded[key], record
+
+    def load_onnx(
+        self, name: str, version: str = "latest", verify: bool = True
+    ) -> Tuple[Any, ModelRecord]:
+        """Load (and cache) an onnxruntime session, verifying ``onnx_sha256`` first.
+
+        A corrupted or swapped ``model.onnx`` raises ``IntegrityError`` before
+        onnxruntime ever parses it, the same fail-fast behaviour as joblib.
+        """
+        import onnxruntime as ort  # lazy: only the ONNX paths need it
+
+        record = self.resolve(name, version)
+        key = (record.name, record.version)
+        if key not in self._sessions:
+            if verify:
+                record.verify_integrity("onnx")
+            elif not record.onnx_path.exists():
+                raise ArtifactMissingError(f"{record.name}_{record.version} has no model.onnx")
+            self._sessions[key] = ort.InferenceSession(
+                str(record.onnx_path), providers=["CPUExecutionProvider"]
+            )
+        return self._sessions[key], record
 
     def list_models(self) -> List[Dict[str, Any]]:
         """A JSON-serializable summary of every registered version."""
@@ -201,17 +298,12 @@ class ModelRegistry:
         return out
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Inspect the model registry.")
-    parser.add_argument("--root", default="models", help="registry root directory")
-    args = parser.parse_args()
-
-    registry = ModelRegistry(root=args.root)
+def _print_listing(registry: ModelRegistry) -> int:
     models = registry.list_models()
     if not models:
-        print(f"No models found under '{args.root}'. Run: python -m src.train_demo")
-        return
-    print(f"Registered models under '{args.root}':\n")
+        print(f"No models found under '{registry.root}'. Run: python -m src.train_demo")
+        return 0
+    print(f"Registered models under '{registry.root}':\n")
     for entry in models:
         tag = "latest" if entry["latest"] else "      "
         auc = entry["metrics"].get("roc_auc")
@@ -222,7 +314,15 @@ def main() -> None:
             f"{entry['features']} features  {auc_str}  {onnx}  "
             f"trained_at={entry['trained_at']}"
         )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Inspect the model registry.")
+    parser.add_argument("--root", default="models", help="registry root directory")
+    args = parser.parse_args(argv)
+    return _print_listing(ModelRegistry(root=args.root))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
